@@ -23,7 +23,8 @@ DEFAULT_VIDEO_SOURCE = os.path.join(BASE_DIR, "test_fall.mp4")
 # =============================================================================
 # KONFIGURASI PARAMETER DETEKSI JATUH (KALIBRASI 4D GRID SEARCH - ACC 95.13%)
 # =============================================================================
-CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.15"))
+CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.45"))
+MIN_VALID_KEYPOINTS = 5              # Minimal 5 keypoint valid (conf > 0.25) agar objek mati/TV tersaring
 ASPECT_RATIO_THRESHOLD      = 0.80   # Lebar vs Tinggi kotak pembatas
 TORSO_ANGLE_THRESHOLD       = 52.5   # Kemiringan sudut torso (derajat)
 VERTICAL_VELOCITY_THRESHOLD = 14.0   # Kecepatan turun instan (px/step)
@@ -406,6 +407,7 @@ class FallDetectionWorker:
         # Memori global ruangan untuk mengatasi ByteTrack ID Switching saat jatuh
         self.room_last_upright_time = 0.0
         self.room_last_motion_time = 0.0
+        self.room_last_motion_pos = None
 
         # Shared YOLO model atau inisialisasi lokal
         if model_instance is not None:
@@ -512,6 +514,7 @@ class FallDetectionWorker:
                     last_alert_time = 0.0
                     self.room_last_upright_time = 0.0
                     self.room_last_motion_time = 0.0
+                    self.room_last_motion_pos = None
             prev_small_gray = small_gray
 
             # 2. INFERENSI POSE & TRACKING
@@ -528,6 +531,10 @@ class FallDetectionWorker:
             current_time = time.time()
             active_ids = set()
             frame_h, frame_w = frame.shape[:2]
+            frame_scale = frame_h / 480.0
+            vel_thresh = VERTICAL_VELOCITY_THRESHOLD * frame_scale
+            drop_thresh = SLOW_FALL_DROP_THRESHOLD * frame_scale
+            inact_thresh = 25.0 * frame_scale
 
             if results[0].boxes.id is not None and results[0].keypoints is not None:
                 boxes = results[0].boxes.xyxy.cpu().numpy()
@@ -536,14 +543,18 @@ class FallDetectionWorker:
                 keypoints_data = results[0].keypoints.data.cpu().numpy()
 
                 for i, (box, raw_track_id, kpts) in enumerate(zip(boxes, track_ids, keypoints_xy)):
+                    person_kpts = keypoints_data[i]
+                    if int((person_kpts[:, 2] > 0.25).sum()) < MIN_VALID_KEYPOINTS:
+                        continue
+
                     box_center = get_box_center(box)
                     box_w = box[2] - box[0]
                     box_h = box[3] - box[1]
 
-                    # 3. SPATIAL ID RE-LINKING (Radius 160px agar tidak terputus saat jatuh membujur)
+                    # 3. SPATIAL ID RE-LINKING (Radius diskalakan ke resolusi kamera)
                     if raw_track_id not in trackers:
                         inherited_tracker = None
-                        min_dist = 160.0
+                        min_dist = 160.0 * frame_scale
                         for old_id, old_tracker in list(trackers.items()):
                             if old_id not in track_ids and (current_time - old_tracker.last_seen_time) < 3.0:
                                 if old_tracker.last_center is not None:
@@ -573,7 +584,7 @@ class FallDetectionWorker:
                     r_sh_conf = person_kpts[R_SHOULDER][2] if len(person_kpts) > R_SHOULDER else 0
 
                     hip_pos = get_valid_point(kpts, person_kpts, L_HIP, R_HIP, 0.30)
-                    if hip_pos is not None and hip_pos[1] > (frame_h * 0.94):
+                    if hip_pos is not None and hip_pos[1] > (frame_h * 0.96):
                         hip_pos = None
 
                     shoulder_pos = get_valid_point(kpts, person_kpts, L_SHOULDER, R_SHOULDER, 0.25)
@@ -594,7 +605,7 @@ class FallDetectionWorker:
                     torso_angle = None
                     total_drop = tracker.total_vertical_drop()
                     v_velocity = tracker.vertical_velocity()
-                    inactive = tracker.is_inactive(box)
+                    inactive = tracker.is_inactive(box, movement_threshold=inact_thresh)
                     tracker.update_state(box, hip_pos)
 
                     ankle_pos = get_valid_point(kpts, person_kpts, L_ANKLE, R_ANKLE, 0.20)
@@ -605,12 +616,24 @@ class FallDetectionWorker:
                     floor_collapse_ratio = calc_floor_collapse_ratio(box, frame_h)
 
                     # 1. ANALISIS PERSPEKTIF RUANGAN (Menggunakan Parameter ke-4: floor_collapse_ratio)
-                    # Pada CCTV sudut atas, orang yang jatuh membujur ke arah kamera akan berada di lantai bawah
-                    # (box[3] > 0.68 * frame_h), namun pucuk badannya tidak menjulang ke atas (floor_collapse_ratio > 0.40).
-                    # Orang yang benar-benar berdiri di zona depan pasti menjulang tinggi (box[1] < 0.35 * frame_h).
+                    # Pada CCTV sudut atas, orang yang jatuh membujur ke arah kamera berada di lantai bawah
+                    # (box[3] > 0.68 * frame_h), pucuk badannya tidak menjulang (floor_collapse_ratio > 0.40),
+                    # dan tinggi box < 51% frame.
                     is_longitudinal_floor_pose = (
                         (box[3] > (frame_h * 0.68))
                         and (floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD)
+                        and (box_h < (frame_h * 0.51))
+                    )
+
+                    # Guard duduk tegak di kursi/meja (hanya di luar zona rebah lantai rendah)
+                    is_seated_upright = (
+                        not is_longitudinal_floor_pose
+                        and has_valid_torso
+                        and torso_angle is not None
+                        and torso_angle < 22.0
+                        and (hip_pos[1] - shoulder_pos[1]) > (box_h * 0.15)
+                        and (tracker.max_upright_height == 0 or box_h >= (tracker.max_upright_height * 0.65))
+                        and aspect_ratio < 0.78
                     )
 
                     # 2. HUKUM ANATOMI VERTIKAL (Validasi Berdiri Tegak & Duduk Normal)
@@ -626,23 +649,24 @@ class FallDetectionWorker:
                         else:
                             hip_above_lower = True
 
-                        if shoulder_above_hip and hip_above_lower:
+                        if (shoulder_above_hip and hip_above_lower) or is_seated_upright:
                             if torso_angle is not None and torso_angle < 32.0 and aspect_ratio < 0.60:
                                 is_anatomically_upright = True
-                            elif aspect_ratio < 0.72 and (torso_angle is not None and torso_angle < 38.0):
+                            elif aspect_ratio < 0.78 and (torso_angle is not None and torso_angle < 38.0):
                                 is_anatomically_upright = True
 
-                    # 3. DETEKSI LONJAKAN KINETIKA JATUH
+                    # 3. DETEKSI LONJAKAN KINETIKA JATUH (Diskalakan ke resolusi frame)
                     has_kinetic_drop = (
-                        v_velocity > VERTICAL_VELOCITY_THRESHOLD
-                        or total_drop > SLOW_FALL_DROP_THRESHOLD
+                        v_velocity > vel_thresh
+                        or total_drop > drop_thresh
                         or (tracker.max_upright_height > 0 and box_h < tracker.max_upright_height * 0.60)
                     )
 
-                    if has_kinetic_drop and tracker.has_been_upright:
+                    if has_kinetic_drop and tracker.has_been_upright and not is_anatomically_upright:
                         tracker.last_fall_motion_time = current_time
                         tracker.suspect_grace_until = current_time + 3.5
                         self.room_last_motion_time = current_time
+                        self.room_last_motion_pos = box_center
 
                     recent_drop = (current_time - tracker.last_fall_motion_time) <= 4.0
                     in_grace_period = current_time < tracker.suspect_grace_until
@@ -666,10 +690,15 @@ class FallDetectionWorker:
 
                     # 5. KEPUTUSAN STATE MACHINE
                     # Deteksi jatuh adalah PERISTIWA (Event), BUKAN sekadar postur statis.
-                    # Harus ada riwayat transisi kinetik (drop/motion) dari subjek atau level ruangan.
+                    # Memori ruangan dibatasi jarak spasial agar objek jauh (TV/kursi/orang lain) tidak meminjam drop.
+                    near_room_motion = (
+                        self.room_last_motion_pos is not None
+                        and math.dist(box_center, self.room_last_motion_pos) < (220.0 * frame_scale)
+                    )
                     room_recent_fall = (
                         (current_time - self.room_last_motion_time <= 4.0)
                         and (current_time - self.room_last_upright_time <= 8.0)
+                        and near_room_motion
                     )
                     has_fall_dynamics = recent_drop or in_grace_period or room_recent_fall
 
