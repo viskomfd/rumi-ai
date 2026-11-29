@@ -5,7 +5,8 @@ import os
 import re
 import threading
 import subprocess
-from typing import Optional
+import base64
+from typing import Optional, Dict, Any, Tuple, List
 
 import cv2
 import numpy as np
@@ -21,17 +22,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_VIDEO_SOURCE = os.path.join(BASE_DIR, "test_fall.mp4")
 
 # =============================================================================
-# KONFIGURASI PARAMETER DETEKSI JATUH (KALIBRASI 4D GRID SEARCH - ACC 95.13%)
+# KONFIGURASI PARAMETER DETEKSI JATUH (RUMI v2 — KALIBRASI 4D GRID SEARCH + ADAPTIVE TEMPORAL)
 # =============================================================================
-CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.45"))
-MIN_VALID_KEYPOINTS = 5              # Minimal 5 keypoint valid (conf > 0.25) agar objek mati/TV tersaring
-ASPECT_RATIO_THRESHOLD      = 0.80   # Lebar vs Tinggi kotak pembatas
-TORSO_ANGLE_THRESHOLD       = 52.5   # Kemiringan sudut torso (derajat)
-VERTICAL_VELOCITY_THRESHOLD = 14.0   # Kecepatan turun instan (px/step)
-FLOOR_COLLAPSE_THRESHOLD    = 0.40   # Parameter ke-4: Rasio batas atas kotak (y1 / frame_h)
+CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.40"))
+ASPECT_RATIO_THRESHOLD      = 0.85   # Lebar vs Tinggi kotak pembatas
+TORSO_ANGLE_THRESHOLD       = 45.0   # Kemiringan sudut torso (derajat)
+VERTICAL_VELOCITY_THRESHOLD = 13.0   # Kecepatan turun instan (px/step @480p)
+FLOOR_COLLAPSE_THRESHOLD    = 0.42   # Parameter ke-4: Rasio batas atas kotak (y1 / frame_h)
 
-SLOW_FALL_DROP_THRESHOLD    = 45.0   # Penurunan vertikal kumulatif (px)
+SLOW_FALL_DROP_THRESHOLD    = 45.0   # Penurunan vertikal kumulatif (px @480p)
+SHORT_DROP_GUARD_THRESHOLD  = 25.0   # Guard penurunan cepat (8-step) untuk membedakan duduk lambat
 INACTIVITY_SECONDS          = float(os.getenv("INACTIVITY_SECONDS", "1.2"))
+INACTIVITY_FAST_SECONDS     = float(os.getenv("INACTIVITY_FAST_SECONDS", "0.45"))
+UPRIGHT_RECOVERY_FRAMES     = int(os.getenv("UPRIGHT_RECOVERY_FRAMES", "2"))
 POSTURE_WINDOW              = 5      # Ukuran sliding window voting postur
 POSTURE_VOTE_RATIO          = 0.4    # Minimal 2 dari 5 frame terindikasi jatuh
 SAME_SPOT_COOLDOWN          = 4.0    # Mencegah spam alert pada titik koordinat yang sama
@@ -232,24 +235,29 @@ class PersonTracker:
         self.last_center = None
         self.last_box = None
         self.max_upright_height = 0.0
+        self.baseline_fcr = None
         self.last_seen_time = time.time()
+        self.last_eval_time = None
         self.alert_sent = False
 
-        # State Machine Flags untuk validasi riwayat jatuh
+        # State Machine Flags untuk validasi riwayat jatuh (RUMI v2)
         self.has_been_upright = False
-        self.last_fall_motion_time = 0.0
+        self.last_fall_motion_time = -999.0
         self.fall_confirmed_latch = False
-        self.suspect_grace_until = 0.0
+        self.suspect_grace_until = -999.0
         self.is_longitudinal_fall = False
+        self.upright_streak = 0
+        self.peak_v = 0.0
+        self.peak_short_drop = 0.0
 
     def update_posture_flag(self, is_fall_posture):
-        self.posture_flags.append(is_fall_posture)
+        self.posture_flags.append(bool(is_fall_posture))
         if len(self.posture_flags) < 2:
-            return is_fall_posture
+            return bool(is_fall_posture)
         true_ratio = sum(self.posture_flags) / len(self.posture_flags)
         return true_ratio >= POSTURE_VOTE_RATIO
 
-    def update_state(self, box, hip_pos=None, is_upright_normal=False):
+    def update_state(self, box, hip_pos=None, is_upright_normal=False, current_time=None):
         center = get_box_center(box)
         box_h = box[3] - box[1]
         self.box_y_history.append(center[1])
@@ -263,10 +271,12 @@ class PersonTracker:
 
         self.last_center = center
         self.last_box = box
-        self.last_seen_time = time.time()
+        now = current_time if current_time is not None else time.time()
+        self.last_seen_time = now
+        self.last_eval_time = now
 
     def vertical_velocity(self):
-        """Kecepatan turun instan per-frame (px/frame)."""
+        """Kecepatan turun instan per-step (px/step)."""
         if len(self.hip_y_history) >= 2:
             instant_v = self.hip_y_history[-1] - self.hip_y_history[-2]
             window_v = (self.hip_y_history[-1] - self.hip_y_history[0]) / max(1, len(self.hip_y_history) - 1)
@@ -278,9 +288,15 @@ class PersonTracker:
         return 0.0
 
     def total_vertical_drop(self):
-        """Total penurunan posisi Y dalam window 20 frame."""
+        """Total penurunan posisi Y dalam window 20 step."""
         drop_hip = (self.hip_y_history[-1] - min(self.hip_y_history)) if len(self.hip_y_history) >= 3 else 0.0
         drop_box = (self.box_y_history[-1] - min(self.box_y_history)) if len(self.box_y_history) >= 3 else 0.0
+        return max(drop_hip, drop_box)
+
+    def short_vertical_drop(self, n=8):
+        """Penurunan vertikal cepat dalam window pendek (8 step) untuk menyaring duduk/membungkuk lambat."""
+        drop_hip = (self.hip_y_history[-1] - min(list(self.hip_y_history)[-n:])) if len(self.hip_y_history) >= 3 else 0.0
+        drop_box = (self.box_y_history[-1] - min(list(self.box_y_history)[-n:])) if len(self.box_y_history) >= 3 else 0.0
         return max(drop_hip, drop_box)
 
     def is_inactive(self, current_box, movement_threshold=25):
@@ -289,6 +305,247 @@ class PersonTracker:
         current_center = get_box_center(current_box)
         dist = math.dist(current_center, self.last_center)
         return dist < movement_threshold
+
+
+# =============================================================================
+# UNIFIED RUMI v2 SPATIO-TEMPORAL EVALUATOR (1:1 PARITY WITH COLAB BENCHMARK)
+# =============================================================================
+
+def evaluate_rumi_v2_step(
+    tracker: PersonTracker,
+    box,
+    kpts,
+    person_kpts,
+    frame_h: int,
+    current_time: float,
+    room_state: Optional[Dict[str, Any]] = None,
+    rf_model=None,
+    rf_thresh: float = 0.60,
+    severe_rf_thresh: float = 0.85,
+) -> Dict[str, Any]:
+    """
+    Evaluasi kinematika + temporal RUMI v2 (sinkron 1:1 dengan eksperimen Colab Cell 10/11).
+    Mendukung mode Rule-Based (default, ~70 FPS) maupun Hybrid RF8 opsional.
+    """
+    dt = (
+        (current_time - tracker.last_eval_time)
+        if (tracker.last_eval_time is not None and current_time > tracker.last_eval_time)
+        else (1.0 / 25.0)
+    )
+    dt = min(max(dt, 1e-3), 0.5)
+
+    frame_scale = frame_h / 480.0
+    vel_thresh = VERTICAL_VELOCITY_THRESHOLD * frame_scale
+    drop_thresh = SLOW_FALL_DROP_THRESHOLD * frame_scale
+    inact_thresh = 25.0 * frame_scale
+
+    box_h = float(box[3] - box[1])
+    aspect_ratio = calc_aspect_ratio(box)
+    floor_collapse_ratio = calc_floor_collapse_ratio(box, frame_h)
+    bot_r = float(box[3]) / (frame_h + 1e-6)
+
+    hip_pos = get_valid_point(kpts, person_kpts, L_HIP, R_HIP, 0.35)
+    if hip_pos is not None and hip_pos[1] > (frame_h * 0.96):
+        hip_pos = None
+
+    shoulder_pos = get_valid_point(kpts, person_kpts, L_SHOULDER, R_SHOULDER, 0.30)
+    knee_pos = get_valid_point(kpts, person_kpts, L_KNEE, R_KNEE, 0.25)
+    ankle_pos = get_valid_point(kpts, person_kpts, L_ANKLE, R_ANKLE, 0.25)
+
+    has_valid_torso = (shoulder_pos is not None and hip_pos is not None)
+    torso_angle = calc_torso_angle(shoulder_pos, hip_pos) if has_valid_torso else None
+    torso_len = math.dist(shoulder_pos, hip_pos) if has_valid_torso else 0.0
+    sh_hip_dy_norm = ((hip_pos[1] - shoulder_pos[1]) / max(1.0, box_h)) if has_valid_torso else 0.0
+
+    # Fix ordering: cek inaktivitas terhadap frame sebelumnya, lalu update history sebelum hitung kinematika
+    inactive = tracker.is_inactive(box, movement_threshold=inact_thresh)
+    tracker.update_state(box, hip_pos, current_time=current_time)
+    v_velocity = tracker.vertical_velocity()
+    total_drop = tracker.total_vertical_drop()
+    short_drop = tracker.short_vertical_drop(8)
+    v_vel_sec = (v_velocity / max(frame_scale, 1e-6)) / dt
+    h_ratio = (box_h / tracker.max_upright_height) if tracker.max_upright_height > 0 else 1.0
+    fcr_delta = (floor_collapse_ratio - tracker.baseline_fcr) if tracker.baseline_fcr is not None else 0.0
+
+    # Guard Close-Up / Half-Body Webcam (memastikan lower-body tidak terlihat agar tidak salah blokir jatuh di lantai)
+    lower_body_absent = (knee_pos is None and ankle_pos is None)
+    is_closeup_upper_body = lower_body_absent and floor_collapse_ratio < 0.45 and (
+        (shoulder_pos is not None and hip_pos is None)
+        or (has_valid_torso and torso_len < (box_h * 0.14) and aspect_ratio < 0.95)
+    )
+
+    # 1. Deteksi Prone Forward-Fall (jatuh membujur ke depan di bagian bawah frame)
+    is_prone_forward = (
+        (floor_collapse_ratio > 0.46)
+        and (bot_r >= 0.95)
+        and (fcr_delta >= 0.30)
+        and not is_closeup_upper_body
+    )
+
+    # 2. Guard Duduk Tegak Normal (dilindungi agar tidak membajak jatuh telungkup/ke depan)
+    is_seated_upright = (
+        has_valid_torso
+        and torso_angle is not None
+        and torso_angle < 24.0
+        and sh_hip_dy_norm > 0.14
+        and (tracker.max_upright_height == 0 or h_ratio >= 0.62)
+        and aspect_ratio < 0.80
+        and not is_prone_forward
+    )
+
+    # 3. Analisis Perspektif Ruangan (Parameter ke-4: floor_collapse_ratio)
+    is_longitudinal_floor_pose = (
+        (
+            (box[3] > (frame_h * 0.68))
+            and (floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD)
+            and (box_h < (frame_h * 0.52))
+            and not is_seated_upright
+            and not is_closeup_upper_body
+        )
+        or is_prone_forward
+    )
+    tracker.is_longitudinal_fall = is_longitudinal_floor_pose
+
+    # 4. Hukum Anatomi Vertikal (Validasi Berdiri Tegak & Duduk Normal)
+    is_anatomically_upright = is_closeup_upper_body or is_seated_upright
+    if not is_longitudinal_floor_pose and has_valid_torso and not is_anatomically_upright:
+        shoulder_above_hip = sh_hip_dy_norm > 0.12
+        if ankle_pos is not None:
+            hip_above_lower = (ankle_pos[1] - hip_pos[1]) > (box_h * 0.12)
+        elif knee_pos is not None:
+            hip_above_lower = (knee_pos[1] - hip_pos[1]) > (box_h * 0.08)
+        else:
+            hip_above_lower = True
+
+        if shoulder_above_hip and hip_above_lower:
+            if torso_angle is not None and torso_angle < 32.0 and aspect_ratio < 0.60:
+                is_anatomically_upright = True
+            elif aspect_ratio < 0.75 and (torso_angle is not None and torso_angle < 38.0):
+                is_anatomically_upright = True
+
+    # 5. Deteksi Lonjakan Kinetika Jatuh dengan Rapid-Descent Guard
+    drop_ok = (total_drop > drop_thresh) and (short_drop > SHORT_DROP_GUARD_THRESHOLD * frame_scale)
+    h_collapse_ok = (
+        tracker.max_upright_height > 0
+        and h_ratio < 0.52
+        and (short_drop > 18.0 * frame_scale or v_velocity > vel_thresh * 0.6)
+    )
+    has_kinetic_drop = (
+        (v_velocity > vel_thresh)
+        or drop_ok
+        or h_collapse_ok
+        or is_prone_forward
+    )
+
+    if has_kinetic_drop and tracker.has_been_upright:
+        tracker.last_fall_motion_time = current_time
+        tracker.suspect_grace_until = max(tracker.suspect_grace_until, current_time + 3.5)
+        tracker.peak_v = max(tracker.peak_v, v_velocity / max(frame_scale, 1e-6))
+        tracker.peak_short_drop = max(tracker.peak_short_drop, short_drop / max(frame_scale, 1e-6))
+        if room_state is not None:
+            room_state["room_last_motion_time"] = current_time
+
+    # 6. Identifikasi Postur Tergeletak di Lantai & Tingkat Keparahan (Rule-Based atau Hybrid RF8)
+    geom_severe = (
+        (aspect_ratio > 1.15)
+        or (has_valid_torso and torso_angle is not None and torso_angle > 62.0 and floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD)
+        or (has_valid_torso and shoulder_pos[1] >= (hip_pos[1] - 8) and floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD)
+    )
+    rf_prob = 0.0
+    if rf_model is not None:
+        x_vec = np.array(
+            [[aspect_ratio, torso_angle or 0.0, v_vel_sec, floor_collapse_ratio, bot_r, h_ratio, fcr_delta, sh_hip_dy_norm]],
+            dtype=np.float32,
+        )
+        rf_prob = float(rf_model.predict_proba(x_vec)[0, 1])
+        is_floor_posture = (not is_closeup_upper_body) and (not is_anatomically_upright) and ((rf_prob >= rf_thresh) or is_prone_forward)
+        is_severe = rf_prob >= severe_rf_thresh
+        inact_fast = 0.35
+    else:
+        is_floor_posture = False
+        if is_longitudinal_floor_pose:
+            is_floor_posture = True
+        elif not is_anatomically_upright and not is_closeup_upper_body:
+            if has_valid_torso and shoulder_pos[1] >= (hip_pos[1] - 8):
+                is_floor_posture = True
+            elif torso_angle is not None and torso_angle > TORSO_ANGLE_THRESHOLD:
+                is_floor_posture = True
+            elif aspect_ratio > ASPECT_RATIO_THRESHOLD:
+                is_floor_posture = True
+        is_severe = geom_severe
+        inact_fast = INACTIVITY_FAST_SECONDS
+
+    recent_drop = (current_time - tracker.last_fall_motion_time) <= 4.0
+    in_grace_period = current_time < tracker.suspect_grace_until
+    room_recent_fall = False
+    if room_state is not None:
+        room_recent_fall = (
+            (current_time - room_state.get("room_last_motion_time", 0.0) <= 4.0)
+            and (current_time - room_state.get("room_last_upright_time", 0.0) <= 8.0)
+        )
+    has_fall_dynamics = (
+        recent_drop
+        or in_grace_period
+        or room_recent_fall
+        or (tracker.fall_suspected_since is not None and is_floor_posture)
+    )
+
+    # 7. Keputusan State Machine dengan Hysteresis Pemulihan Tegak
+    if is_anatomically_upright:
+        tracker.upright_streak += 1
+        tracker.has_been_upright = True
+        if not is_closeup_upper_body:
+            if box_h > tracker.max_upright_height:
+                tracker.max_upright_height = box_h
+            if tracker.baseline_fcr is None or floor_collapse_ratio < tracker.baseline_fcr:
+                tracker.baseline_fcr = floor_collapse_ratio
+        if room_state is not None:
+            room_state["room_last_upright_time"] = current_time
+    else:
+        tracker.upright_streak = 0
+
+    should_reset = is_anatomically_upright and (
+        (not tracker.fall_confirmed_latch and tracker.fall_suspected_since is None)
+        or (tracker.upright_streak >= UPRIGHT_RECOVERY_FRAMES)
+    )
+    if should_reset:
+        tracker.fall_confirmed_latch = False
+        tracker.fall_suspected_since = None
+        tracker.suspect_grace_until = -999.0
+        tracker.alert_sent = False
+        tracker.posture_flags.clear()
+        tracker.peak_v = 0.0
+        tracker.peak_short_drop = 0.0
+        raw_posture_flag = False
+    else:
+        raw_posture_flag = bool(tracker.fall_confirmed_latch or (is_floor_posture and has_fall_dynamics))
+
+    # 8. Temporal Buffer Voting & Two-Tier Adaptive Inactivity Confirmation
+    posture_indicates_fall = tracker.update_posture_flag(raw_posture_flag)
+    confirmed_fall = False
+    if posture_indicates_fall:
+        if tracker.fall_suspected_since is None:
+            tracker.fall_suspected_since = current_time
+        duration = current_time - tracker.fall_suspected_since
+        strong_kin = (tracker.peak_v >= VERTICAL_VELOCITY_THRESHOLD) or (tracker.peak_short_drop >= 35.0)
+        req_inactivity = inact_fast if (is_severe and strong_kin and floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD) else INACTIVITY_SECONDS
+        if (duration >= req_inactivity and inactive) or tracker.fall_confirmed_latch:
+            confirmed_fall = True
+            tracker.fall_confirmed_latch = True
+    else:
+        if not tracker.fall_confirmed_latch:
+            tracker.fall_suspected_since = None
+            tracker.alert_sent = False
+
+    return {
+        "aspect_ratio": aspect_ratio,
+        "torso_angle": torso_angle or 0.0,
+        "floor_collapse_ratio": floor_collapse_ratio,
+        "v_velocity": v_velocity,
+        "rf_prob": rf_prob,
+        "posture_indicates_fall": posture_indicates_fall,
+        "confirmed_fall": confirmed_fall,
+    }
 
 
 # =============================================================================
@@ -407,7 +664,6 @@ class FallDetectionWorker:
         # Memori global ruangan untuk mengatasi ByteTrack ID Switching saat jatuh
         self.room_last_upright_time = 0.0
         self.room_last_motion_time = 0.0
-        self.room_last_motion_pos = None
 
         # Shared YOLO model atau inisialisasi lokal
         if model_instance is not None:
@@ -514,7 +770,6 @@ class FallDetectionWorker:
                     last_alert_time = 0.0
                     self.room_last_upright_time = 0.0
                     self.room_last_motion_time = 0.0
-                    self.room_last_motion_pos = None
             prev_small_gray = small_gray
 
             # 2. INFERENSI POSE & TRACKING
@@ -531,10 +786,6 @@ class FallDetectionWorker:
             current_time = time.time()
             active_ids = set()
             frame_h, frame_w = frame.shape[:2]
-            frame_scale = frame_h / 480.0
-            vel_thresh = VERTICAL_VELOCITY_THRESHOLD * frame_scale
-            drop_thresh = SLOW_FALL_DROP_THRESHOLD * frame_scale
-            inact_thresh = 25.0 * frame_scale
 
             if results[0].boxes.id is not None and results[0].keypoints is not None:
                 boxes = results[0].boxes.xyxy.cpu().numpy()
@@ -542,19 +793,20 @@ class FallDetectionWorker:
                 keypoints_xy = results[0].keypoints.xy.cpu().numpy()
                 keypoints_data = results[0].keypoints.data.cpu().numpy()
 
+                frame_scale = frame_h / 480.0
+                relink_radius = 160.0 * frame_scale
+                room_state = {
+                    "room_last_upright_time": self.room_last_upright_time,
+                    "room_last_motion_time": self.room_last_motion_time,
+                }
+
                 for i, (box, raw_track_id, kpts) in enumerate(zip(boxes, track_ids, keypoints_xy)):
-                    person_kpts = keypoints_data[i]
-                    if int((person_kpts[:, 2] > 0.25).sum()) < MIN_VALID_KEYPOINTS:
-                        continue
-
                     box_center = get_box_center(box)
-                    box_w = box[2] - box[0]
-                    box_h = box[3] - box[1]
 
-                    # 3. SPATIAL ID RE-LINKING (Radius diskalakan ke resolusi kamera)
+                    # 3. SPATIAL ID RE-LINKING (Radius diskalakan ke resolusi agar tidak terputus saat jatuh membujur)
                     if raw_track_id not in trackers:
                         inherited_tracker = None
-                        min_dist = 160.0 * frame_scale
+                        min_dist = relink_radius
                         for old_id, old_tracker in list(trackers.items()):
                             if old_id not in track_ids and (current_time - old_tracker.last_seen_time) < 3.0:
                                 if old_tracker.last_center is not None:
@@ -575,211 +827,59 @@ class FallDetectionWorker:
                     tracker = trackers[raw_track_id]
                     active_ids.add(raw_track_id)
 
-                    raw_posture_flag = False
                     person_kpts = keypoints_data[i]
-                    aspect_ratio = calc_aspect_ratio(box)
-
-                    nose_conf = person_kpts[NOSE][2] if len(person_kpts) > NOSE else 0
-                    l_sh_conf = person_kpts[L_SHOULDER][2] if len(person_kpts) > L_SHOULDER else 0
-                    r_sh_conf = person_kpts[R_SHOULDER][2] if len(person_kpts) > R_SHOULDER else 0
-
-                    hip_pos = get_valid_point(kpts, person_kpts, L_HIP, R_HIP, 0.30)
-                    if hip_pos is not None and hip_pos[1] > (frame_h * 0.96):
-                        hip_pos = None
-
-                    shoulder_pos = get_valid_point(kpts, person_kpts, L_SHOULDER, R_SHOULDER, 0.25)
-                    knee_pos = get_valid_point(kpts, person_kpts, L_KNEE, R_KNEE, 0.25)
-
-                    is_upper_body_upright = False
-                    if nose_conf > 0.40 and shoulder_pos is not None:
-                        nose_y = kpts[NOSE][1]
-                        if (shoulder_pos[1] - nose_y) > (box_h * 0.12):
-                            if l_sh_conf > 0.35 and r_sh_conf > 0.35:
-                                sh_tilt = calc_shoulder_tilt(kpts[L_SHOULDER], kpts[R_SHOULDER])
-                                if sh_tilt < 35:
-                                    is_upper_body_upright = True
-                            else:
-                                is_upper_body_upright = True
-
-                    # Inisialisasi variabel kinematika & orientasi
-                    torso_angle = None
-                    total_drop = tracker.total_vertical_drop()
-                    v_velocity = tracker.vertical_velocity()
-                    inactive = tracker.is_inactive(box, movement_threshold=inact_thresh)
-                    tracker.update_state(box, hip_pos)
-
-                    ankle_pos = get_valid_point(kpts, person_kpts, L_ANKLE, R_ANKLE, 0.20)
-                    has_valid_torso = (shoulder_pos is not None and hip_pos is not None)
-                    if has_valid_torso:
-                        torso_angle = calc_torso_angle(shoulder_pos, hip_pos)
-
-                    floor_collapse_ratio = calc_floor_collapse_ratio(box, frame_h)
-
-                    # 1. ANALISIS PERSPEKTIF RUANGAN (Menggunakan Parameter ke-4: floor_collapse_ratio)
-                    # Pada CCTV sudut atas, orang yang jatuh membujur ke arah kamera berada di lantai bawah
-                    # (box[3] > 0.68 * frame_h), pucuk badannya tidak menjulang (floor_collapse_ratio > 0.40),
-                    # dan tinggi box < 51% frame.
-                    is_longitudinal_floor_pose = (
-                        (box[3] > (frame_h * 0.68))
-                        and (floor_collapse_ratio > FLOOR_COLLAPSE_THRESHOLD)
-                        and (box_h < (frame_h * 0.51))
+                    step_out = evaluate_rumi_v2_step(
+                        tracker=tracker,
+                        box=box,
+                        kpts=kpts,
+                        person_kpts=person_kpts,
+                        frame_h=frame_h,
+                        current_time=current_time,
+                        room_state=room_state,
                     )
-
-                    # Guard duduk tegak di kursi/meja (hanya di luar zona rebah lantai rendah)
-                    is_seated_upright = (
-                        not is_longitudinal_floor_pose
-                        and has_valid_torso
-                        and torso_angle is not None
-                        and torso_angle < 22.0
-                        and (hip_pos[1] - shoulder_pos[1]) > (box_h * 0.15)
-                        and (tracker.max_upright_height == 0 or box_h >= (tracker.max_upright_height * 0.65))
-                        and aspect_ratio < 0.78
-                    )
-
-                    # 2. HUKUM ANATOMI VERTIKAL (Validasi Berdiri Tegak & Duduk Normal)
-                    # HANYA valid jika subjek BUKAN dalam posisi rebah longitudinal di lantai!
-                    is_anatomically_upright = False
-                    if not is_longitudinal_floor_pose and has_valid_torso:
-                        shoulder_above_hip = (hip_pos[1] - shoulder_pos[1]) > (box_h * 0.12)
-                        hip_above_lower = False
-                        if ankle_pos is not None:
-                            hip_above_lower = (ankle_pos[1] - hip_pos[1]) > (box_h * 0.12)
-                        elif knee_pos is not None:
-                            hip_above_lower = (knee_pos[1] - hip_pos[1]) > (box_h * 0.08)
-                        else:
-                            hip_above_lower = True
-
-                        if (shoulder_above_hip and hip_above_lower) or is_seated_upright:
-                            if torso_angle is not None and torso_angle < 32.0 and aspect_ratio < 0.60:
-                                is_anatomically_upright = True
-                            elif aspect_ratio < 0.78 and (torso_angle is not None and torso_angle < 38.0):
-                                is_anatomically_upright = True
-
-                    # 3. DETEKSI LONJAKAN KINETIKA JATUH (Diskalakan ke resolusi frame)
-                    has_kinetic_drop = (
-                        v_velocity > vel_thresh
-                        or total_drop > drop_thresh
-                        or (tracker.max_upright_height > 0 and box_h < tracker.max_upright_height * 0.60)
-                    )
-
-                    if has_kinetic_drop and tracker.has_been_upright and not is_anatomically_upright:
-                        tracker.last_fall_motion_time = current_time
-                        tracker.suspect_grace_until = current_time + 3.5
-                        self.room_last_motion_time = current_time
-                        self.room_last_motion_pos = box_center
-
-                    recent_drop = (current_time - tracker.last_fall_motion_time) <= 4.0
-                    in_grace_period = current_time < tracker.suspect_grace_until
-
-                    # 4. IDENTIFIKASI POSTUR TERGELETAK DI LANTAI
-                    is_floor_posture = False
-                    if is_longitudinal_floor_pose:
-                        is_floor_posture = True
-                    elif not is_anatomically_upright:
-                        # Jatuh membujur: bahu berada sejajar atau lebih rendah di layar daripada pinggul
-                        if has_valid_torso and shoulder_pos[1] >= (hip_pos[1] - 8):
-                            is_floor_posture = True
-                        # Jatuh melintang / miring
-                        elif torso_angle is not None and torso_angle > TORSO_ANGLE_THRESHOLD:
-                            is_floor_posture = True
-                        elif aspect_ratio > ASPECT_RATIO_THRESHOLD:
-                            is_floor_posture = True
-                        # Bounding box kolaps drastis dibanding tinggi saat berdiri
-                        elif tracker.max_upright_height > 0 and box_h < (tracker.max_upright_height * 0.60):
-                            is_floor_posture = True
-
-                    # 5. KEPUTUSAN STATE MACHINE
-                    # Deteksi jatuh adalah PERISTIWA (Event), BUKAN sekadar postur statis.
-                    # Memori ruangan dibatasi jarak spasial agar objek jauh (TV/kursi/orang lain) tidak meminjam drop.
-                    near_room_motion = (
-                        self.room_last_motion_pos is not None
-                        and math.dist(box_center, self.room_last_motion_pos) < (220.0 * frame_scale)
-                    )
-                    room_recent_fall = (
-                        (current_time - self.room_last_motion_time <= 4.0)
-                        and (current_time - self.room_last_upright_time <= 8.0)
-                        and near_room_motion
-                    )
-                    has_fall_dynamics = recent_drop or in_grace_period or room_recent_fall
-
-                    if is_anatomically_upright:
-                        # Subjek terverifikasi berdiri/duduk tegak: RESET SEMUA INDIKASI JATUH
-                        tracker.has_been_upright = True
-                        if box_h > tracker.max_upright_height:
-                            tracker.max_upright_height = box_h
-                        self.room_last_upright_time = current_time
-                        tracker.fall_confirmed_latch = False
-                        tracker.fall_suspected_since = None
-                        tracker.suspect_grace_until = 0.0
-                        tracker.alert_sent = False
-                        tracker.posture_flags.clear()
-                        raw_posture_flag = False
-                    else:
-                        if tracker.fall_confirmed_latch:
-                            # Jika sudah terkonfirmasi jatuh sebelumnya, kunci status selama belum berdiri
-                            raw_posture_flag = True
-                        elif is_floor_posture and has_fall_dynamics:
-                            # Postur rebah di lantai HANYA menjadi indikasi jatuh jika ada riwayat transisi kinetik
-                            raw_posture_flag = True
-                        elif has_kinetic_drop and tracker.has_been_upright:
-                            raw_posture_flag = True
-                        else:
-                            # Orang sedang tidur/rebahan santai tanpa peristiwa jatuh: Tetap Normal
-                            raw_posture_flag = False
-
-                    # 5. TEMPORAL BUFFER & INACTIVITY CONFIRMATION
-                    posture_indicates_fall = tracker.update_posture_flag(raw_posture_flag)
+                    aspect_ratio = step_out["aspect_ratio"]
+                    floor_collapse_ratio = step_out["floor_collapse_ratio"]
+                    v_velocity = step_out["v_velocity"]
+                    posture_indicates_fall = step_out["posture_indicates_fall"]
+                    confirmed_fall = step_out["confirmed_fall"]
 
                     status_text = "Normal"
-                    if posture_indicates_fall:
-                        status_text = "Suspected Fall"
-                        if tracker.fall_suspected_since is None:
-                            tracker.fall_suspected_since = current_time
-
-                        duration = current_time - tracker.fall_suspected_since
-
-                        # Kunci status FALL DETECTED jika inaktif di lantai atau latch aktif
-                        if (duration >= INACTIVITY_SECONDS and inactive) or tracker.fall_confirmed_latch:
-                            status_text = "FALL DETECTED"
-                            tracker.fall_confirmed_latch = True
-                            if not tracker.alert_sent:
-                                is_same_spot_spam = (
-                                    last_alert_pos is not None
-                                    and math.dist(box_center, last_alert_pos) < 100
-                                    and (current_time - last_alert_time) < SAME_SPOT_COOLDOWN
+                    if confirmed_fall:
+                        status_text = "FALL DETECTED"
+                        if not tracker.alert_sent:
+                            is_same_spot_spam = (
+                                last_alert_pos is not None
+                                and math.dist(box_center, last_alert_pos) < 100
+                                and (current_time - last_alert_time) < SAME_SPOT_COOLDOWN
+                            )
+                            if not is_same_spot_spam:
+                                print(f"[FALL DETECTED] Person #{tracker.display_id} di '{self.camera_name}'!")
+                                snapshot_img = frame.copy()
+                                x1, y1, x2, y2 = [int(v) for v in box]
+                                cv2.rectangle(snapshot_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
+                                cv2.putText(
+                                    snapshot_img,
+                                    f"FALL DETECTED: ID {tracker.display_id}",
+                                    (x1, max(25, y1 - 10)),
+                                    cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.8,
+                                    (0, 0, 255),
+                                    2
                                 )
-                                if not is_same_spot_spam:
-                                    print(f"[FALL DETECTED] Person #{tracker.display_id} di '{self.camera_name}'!")
-                                    snapshot_img = frame.copy()
-                                    x1, y1, x2, y2 = [int(v) for v in box]
-                                    cv2.rectangle(snapshot_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
-                                    cv2.putText(
-                                        snapshot_img,
-                                        f"FALL DETECTED: ID {tracker.display_id}",
-                                        (x1, max(25, y1 - 10)),
-                                        cv2.FONT_HERSHEY_SIMPLEX,
-                                        0.8,
-                                        (0, 0, 255),
-                                        2
-                                    )
 
-                                    post_fall_recording = True
-                                    post_fall_frames = []
-                                    pending_incident = {
-                                        "confidence": 0.92,
-                                        "snapshot_frame": snapshot_img,
-                                        "pre_frames": list(pre_fall_buffer)
-                                    }
+                                post_fall_recording = True
+                                post_fall_frames = []
+                                pending_incident = {
+                                    "confidence": 0.92,
+                                    "snapshot_frame": snapshot_img,
+                                    "pre_frames": list(pre_fall_buffer)
+                                }
 
-                                    last_alert_time = current_time
-                                    last_alert_pos = box_center
-                                tracker.alert_sent = True
-                        elif tracker.alert_sent:
-                            status_text = "FALL DETECTED"
-                    else:
-                        if not tracker.fall_confirmed_latch:
-                            tracker.fall_suspected_since = None
-                            tracker.alert_sent = False
+                                last_alert_time = current_time
+                                last_alert_pos = box_center
+                            tracker.alert_sent = True
+                    elif posture_indicates_fall:
+                        status_text = "FALL DETECTED" if tracker.alert_sent else "Suspected Fall"
 
                     if self.debug_gui and annotated_frame is not None:
                         x1, y1 = int(box[0]), int(box[1])
@@ -795,6 +895,9 @@ class FallDetectionWorker:
                             color,
                             2,
                         )
+
+                self.room_last_upright_time = room_state["room_last_upright_time"]
+                self.room_last_motion_time = room_state["room_last_motion_time"]
 
             # Bersihkan tracker kadaluarsa
             for raw_id, tracker in list(trackers.items()):
@@ -814,8 +917,318 @@ class FallDetectionWorker:
 
 
 # =============================================================================
+# WRAPPER ADAPTER UNTUK FASTAPI & CAMERA STREAM MANAGER
+# =============================================================================
+
+class FallDetector:
+    """
+    Wrapper adapter untuk inferensi YOLO11-pose dan pipeline deteksi jatuh RUMI (Kalibrasi 4D Grid Search).
+    Kompatibel dengan CameraStreamManager dan API endpoint /api/model.
+    """
+    def __init__(self, model_path: Optional[str] = None):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device
+        self.infer_lock = threading.Lock()
+        self.camera_states: Dict[str, Dict[str, Any]] = {}
+
+        candidate_paths = [
+            model_path,
+            os.getenv("YOLO_MODEL_PATH"),
+            os.path.join(BASE_DIR, "yolo11_rumi.pt"),
+            os.path.join(BASE_DIR, "..", "yolo11_rumi.pt"),
+            os.path.join(BASE_DIR, "..", "..", "yolo11_rumi.pt"),
+            "yolo11_rumi.pt",
+            os.path.join(BASE_DIR, "yolo11n-pose.pt"),
+            os.path.join(BASE_DIR, "..", "yolo11n-pose.pt"),
+            "yolo11n-pose.pt",
+            os.path.join(BASE_DIR, "yolov8n-pose.pt"),
+            os.path.join(BASE_DIR, "..", "yolov8n-pose.pt"),
+            "yolov8n-pose.pt"
+        ]
+        self.model_path = next((p for p in candidate_paths if p and os.path.exists(p)), os.path.join(BASE_DIR, "yolo11_rumi.pt"))
+        self.model = None
+        self.is_loaded = False
+        self._load_model()
+
+    def _get_cam_state(self, camera_id: Optional[str]) -> Dict[str, Any]:
+        cam_key = camera_id or "default"
+        if cam_key not in self.camera_states:
+            self.camera_states[cam_key] = {
+                "trackers": {},
+                "room_last_upright_time": 0.0,
+                "room_last_motion_time": 0.0,
+                "last_alert_time": 0.0,
+                "last_alert_pos": None,
+                "prev_small_gray": None,
+            }
+        return self.camera_states[cam_key]
+
+    def _load_model(self):
+        if not os.path.exists(self.model_path):
+            print(f"[FallDetector WARNING] File model '{self.model_path}' belum ditemukan.")
+            return
+        try:
+            self.model = YOLO(self.model_path).to(self.device)
+            self.is_loaded = True
+            print(f"[FallDetector] Berhasil memuat model YOLO ({self.device}): {self.model_path}")
+        except Exception as e:
+            print(f"[FallDetector ERROR] Gagal memuat model: {e}")
+
+    def reset_trackers(self, camera_id: Optional[str] = None):
+        if camera_id:
+            self.camera_states.pop(camera_id, None)
+        else:
+            self.camera_states.clear()
+
+    def process_cv2_frame(
+        self,
+        frame: np.ndarray,
+        on_fall_callback=None,
+        camera_name: str = "Ruang Tamu · Cam 01",
+        location: str = "Ruang Tamu",
+        camera_id: Optional[str] = None
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """
+        Memproses 1 frame OpenCV numpy array menggunakan YOLO11-pose + Kalibrasi 4D Grid Search.
+        Mengembalikan (annotated_frame, telemetry).
+        """
+        start_time = time.time()
+        telemetry: Dict[str, Any] = {
+            "person_detected": False,
+            "fall_detected": False,
+            "status": "NORMAL",
+            "confidence": 0.0,
+            "aspect_ratio": 0.0,
+            "torso_angle": 0.0,
+            "floor_collapse_ratio": 0.0,
+            "v_velocity": 0.0,
+            "latency_ms": 0.0,
+            "track_id": None,
+            "bounding_box": []
+        }
+
+        if not self.is_loaded or self.model is None or frame is None:
+            return frame, telemetry
+
+        state = self._get_cam_state(camera_id)
+        trackers: Dict[int, PersonTracker] = state["trackers"]
+
+        annotated_frame = frame.copy()
+        current_time = time.time()
+        frame_h, frame_w = frame.shape[:2]
+
+        # 1. Scene cut detection
+        small_gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
+        if state["prev_small_gray"] is not None:
+            scene_diff = np.mean(cv2.absdiff(small_gray, state["prev_small_gray"]))
+            if scene_diff > 12.0:
+                trackers.clear()
+                state["last_alert_pos"] = None
+                state["last_alert_time"] = 0.0
+                state["room_last_upright_time"] = 0.0
+                state["room_last_motion_time"] = 0.0
+        state["prev_small_gray"] = small_gray
+
+        with self.infer_lock:
+            try:
+                results = self.model.track(
+                    frame,
+                    imgsz=640,
+                    persist=True,
+                    conf=CONF_THRESHOLD,
+                    tracker="bytetrack.yaml",
+                    verbose=False
+                )
+            except Exception:
+                try:
+                    results = self.model.predict(
+                        frame,
+                        imgsz=640,
+                        conf=CONF_THRESHOLD,
+                        verbose=False
+                    )
+                except Exception:
+                    return frame, telemetry
+
+        if not results or len(results) == 0:
+            return annotated_frame, telemetry
+
+        res = results[0]
+        if res.keypoints is None or res.boxes is None or len(res.boxes) == 0:
+            return annotated_frame, telemetry
+
+        boxes = res.boxes.xyxy.cpu().numpy()
+        keypoints_xy = res.keypoints.xy.cpu().numpy()
+        keypoints_data = res.keypoints.data.cpu().numpy()
+
+        if res.boxes.id is not None:
+            track_ids = res.boxes.id.int().cpu().tolist()
+        else:
+            track_ids = list(range(len(boxes)))
+
+        confs = res.boxes.conf.cpu().numpy() if res.boxes.conf is not None else [0.9] * len(boxes)
+
+        active_ids = set()
+        fall_confirmed_any = False
+
+        frame_scale = frame_h / 480.0
+        relink_radius = 160.0 * frame_scale
+
+        for i, (box, raw_track_id, kpts, conf) in enumerate(zip(boxes, track_ids, keypoints_xy, confs)):
+            box_center = get_box_center(box)
+
+            # Spatial ID Re-linking (Radius diskalakan ke resolusi agar tidak terputus saat jatuh membujur)
+            if raw_track_id not in trackers:
+                inherited_tracker = None
+                min_dist = relink_radius
+                for old_id, old_tracker in list(trackers.items()):
+                    if old_id not in track_ids and (current_time - old_tracker.last_seen_time) < 3.0:
+                        if old_tracker.last_center is not None:
+                            dist = math.dist(box_center, old_tracker.last_center)
+                            if dist < min_dist:
+                                min_dist = dist
+                                inherited_tracker = (old_id, old_tracker)
+
+                if inherited_tracker is not None:
+                    old_id, tracker_obj = inherited_tracker
+                    tracker_obj.display_id = raw_track_id
+                    tracker_obj.last_seen_time = current_time
+                    del trackers[old_id]
+                    trackers[raw_track_id] = tracker_obj
+                else:
+                    trackers[raw_track_id] = PersonTracker(display_id=raw_track_id)
+
+            tracker = trackers[raw_track_id]
+            active_ids.add(raw_track_id)
+
+            person_kpts = keypoints_data[i]
+            step_out = evaluate_rumi_v2_step(
+                tracker=tracker,
+                box=box,
+                kpts=kpts,
+                person_kpts=person_kpts,
+                frame_h=frame_h,
+                current_time=current_time,
+                room_state=state,
+                rf_model=getattr(self, "rf_model", None),
+            )
+            aspect_ratio = step_out["aspect_ratio"]
+            torso_angle = step_out["torso_angle"]
+            floor_collapse_ratio = step_out["floor_collapse_ratio"]
+            v_velocity = step_out["v_velocity"]
+            posture_indicates_fall = step_out["posture_indicates_fall"]
+            confirmed_fall = step_out["confirmed_fall"]
+
+            status_text = "NORMAL"
+            if confirmed_fall:
+                status_text = "FALL DETECTED"
+                fall_confirmed_any = True
+
+                if not tracker.alert_sent:
+                    is_same_spot_spam = (
+                        state["last_alert_pos"] is not None
+                        and math.dist(box_center, state["last_alert_pos"]) < 100
+                        and (current_time - state["last_alert_time"]) < SAME_SPOT_COOLDOWN
+                    )
+                    if not is_same_spot_spam and on_fall_callback:
+                        try:
+                            snapshot_img = annotated_frame.copy()
+                            x1, y1, x2, y2 = [int(v) for v in box]
+                            cv2.rectangle(snapshot_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
+                            cv2.putText(
+                                snapshot_img,
+                                f"FALL DETECTED: ID {tracker.display_id}",
+                                (x1, max(25, y1 - 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.8,
+                                (0, 0, 255),
+                                2
+                            )
+                            on_fall_callback(snapshot_img, tracker.display_id, float(conf))
+                            state["last_alert_time"] = current_time
+                            state["last_alert_pos"] = box_center
+                        except Exception as e:
+                            print(f"[FallDetector] Callback error: {e}")
+                    tracker.alert_sent = True
+            elif posture_indicates_fall:
+                status_text = "FALL DETECTED" if tracker.alert_sent else "SUSPECTED FALL"
+
+            # Draw visual bounding box and telemetry label
+            x1, y1, x2, y2 = [int(v) for v in box]
+            color = (0, 0, 255) if "FALL DETECTED" in status_text else ((0, 165, 255) if "SUSPECTED" in status_text else (0, 255, 0))
+            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
+            label = f"ID {tracker.display_id}: {status_text} | AR:{aspect_ratio:.2f} | FCR:{floor_collapse_ratio:.2f} | Vel:{v_velocity:.1f}"
+            cv2.putText(
+                annotated_frame,
+                label,
+                (x1, max(20, y1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                color,
+                2
+            )
+
+            telemetry.update({
+                "person_detected": True,
+                "fall_detected": bool(fall_confirmed_any),
+                "status": status_text,
+                "confidence": round(float(conf), 2),
+                "aspect_ratio": round(float(aspect_ratio), 2),
+                "torso_angle": round(float(torso_angle or 0.0), 2),
+                "floor_collapse_ratio": round(float(floor_collapse_ratio), 2),
+                "v_velocity": round(float(v_velocity), 2),
+                "track_id": tracker.display_id,
+                "bounding_box": [float(b) for b in box]
+            })
+
+        for raw_id, tr in list(trackers.items()):
+            if raw_id not in active_ids and (current_time - tr.last_seen_time) > 3.0:
+                del trackers[raw_id]
+
+        telemetry["latency_ms"] = round((time.time() - start_time) * 1000, 2)
+        return annotated_frame, telemetry
+
+    def process_frame(self, frame_bytes: Optional[bytes] = None, return_annotated: bool = False) -> Dict[str, Any]:
+        start_time = time.time()
+        if frame_bytes is None:
+            return self.simulate_fall()
+
+        nparr = np.frombuffer(frame_bytes, np.uint8)
+        frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("Gagal mendecode frame gambar.")
+
+        annotated_frame, telemetry = self.process_cv2_frame(frame)
+        if return_annotated:
+            _, buffer = cv2.imencode(".jpg", annotated_frame)
+            telemetry["annotated_image_base64"] = base64.b64encode(buffer).decode("utf-8")
+
+        telemetry["latency_ms"] = round((time.time() - start_time) * 1000, 2)
+        return telemetry
+
+    def simulate_fall(self) -> Dict[str, Any]:
+        return {
+            "fall_detected": True,
+            "confidence": 0.98,
+            "person_detected": True,
+            "status": "FALL DETECTED",
+            "aspect_ratio": 1.45,
+            "torso_angle": 68.5,
+            "floor_collapse_ratio": 0.52,
+            "v_velocity": 34.0,
+            "bounding_box": [80.0, 250.0, 460.0, 390.0],
+            "latency_ms": 24.5,
+            "source": "simulation_trigger"
+        }
+
+# Global singleton detector
+detector = FallDetector()
+
+
+# =============================================================================
 # STANDALONE EXECUTION (Untuk pengujian lokal)
 # =============================================================================
+
 
 def main():
     print("=== Rumi Fall Detection Engine (Standalone Mode) ===")
